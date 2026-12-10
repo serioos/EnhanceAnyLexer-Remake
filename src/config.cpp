@@ -67,8 +67,6 @@ void finalize_lexer(LexerConfig& lexer, bool use_rgb_format) {
 
 const LexerConfig* PluginConfig::find_lexer(std::string_view lower_name) const noexcept {
     if (lower_name.empty()) return nullptr;
-    // Construct temporary lookup key only if needed (C++20 transparent hash optional;
-    // string is short so SSO avoids heap allocation for <=15-22 char language names).
     const std::string key(lower_name);
     if (auto it = lexers.find(key); it != lexers.end()) {
         return &it->second;
@@ -108,6 +106,7 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
     const std::uint64_t next_version = out.version + 1;
     out = PluginConfig{};
     out.version = next_version;
+    out.global_lexer.name = "global";
 
     // Strip UTF-8 BOM if present
     if (content.size() >= 3 &&
@@ -125,7 +124,6 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
 
     auto commit_lexer = [&]() {
         if (section == SectionKind::Lexer && !current_lexer.name.empty()) {
-            // Merge if the same section name appears more than once
             auto [it, inserted] = out.lexers.emplace(current_lexer.name, std::move(current_lexer));
             if (!inserted) {
                 auto& existing = it->second;
@@ -135,6 +133,17 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
                 }
             }
             current_lexer = LexerConfig{};
+        }
+    };
+
+    auto append_rule_if_valid = [](std::string_view line, LexerConfig& target) {
+        ParsedRuleLine parsed{};
+        if (parse_rule_line(line, false, parsed)) {
+            RegexRule rule{};
+            rule.pattern.assign(parsed.regex.data(), parsed.regex.size());
+            rule.bgr_color = parsed.bgr_color;
+            rule.whitelist_mask = parsed.whitelist_mask;
+            target.rules.push_back(std::move(rule));
         }
     };
 
@@ -205,6 +214,11 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
                 if (auto v = parse_int(val); v.has_value() && *v >= 0) {
                     out.global.max_file_size = static_cast<std::size_t>(*v);
                 }
+            } else if (key == "excluded_styles") {
+                parse_style_list(val, out.global_lexer.excluded_mask);
+            } else {
+                // Color/regex rules placed in [global] apply to ALL languages!
+                append_rule_if_valid(line, out.global_lexer);
             }
             continue;
         }
@@ -215,15 +229,7 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
             continue;
         }
 
-        // Parse color[optional whitelist] = regex (defer RGB->BGR conversion until all sections read)
-        ParsedRuleLine parsed{};
-        if (parse_rule_line(line, false, parsed)) {
-            RegexRule rule{};
-            rule.pattern.assign(parsed.regex.data(), parsed.regex.size());
-            rule.bgr_color = parsed.bgr_color;
-            rule.whitelist_mask = parsed.whitelist_mask;
-            current_lexer.rules.push_back(std::move(rule));
-        }
+        append_rule_if_valid(line, current_lexer);
     }
 
     commit_lexer();
@@ -236,6 +242,7 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
         out.global.regex_error_color = rgb_to_bgr(out.global.regex_error_color);
     }
 
+    finalize_lexer(out.global_lexer, out.global.use_rgb_format);
     for (auto& [_, lexer] : out.lexers) {
         finalize_lexer(lexer, out.global.use_rgb_format);
     }
@@ -244,7 +251,8 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
 std::string_view default_config_template() noexcept {
     return
         "; The configuration is stored in an ini-like syntax.\n"
-        "; The global section defines plugin-wide settings.\n"
+        "; The [global] section defines plugin-wide settings AND optional global regex rules\n"
+        "; that apply to ALL languages (language-specific sections run after global rules).\n"
         "; A line starting with a semicolon is treated as a comment line; NO inline comment is supported.\n"
         "; ONLY styling of the text foreground color is supported.\n"
         "; Updates to the configuration are read automatically when the file is saved.\n"
@@ -265,9 +273,9 @@ std::string_view default_config_template() noexcept {
         "; Optional max document size in bytes to enhance (0 = unlimited).\n"
         "max_file_size=0\n"
         "\n"
-        "; Each configured lexer must have a section with its name,\n"
-        "; (use the menu command \"Enhance current language\" to create it automatically)\n"
-        "; followed by one or more lines with the syntax:\n"
+        "; You can also place color = regex rules directly under [global] to apply them everywhere,\n"
+        "; or create per-language sections (use \"Enhance current language\" from the plugin menu).\n"
+        "; Syntax:\n"
         ";   color[optional whitelist] = regular expression\n"
         "; Colors may be decimal (0..16777215) or hex (0xff00ff, #ff00ff, #f0f).\n"
         "; Optional excluded_styles = 1,2,3,... skips matches on those lexer style IDs.\n"

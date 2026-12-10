@@ -74,7 +74,6 @@ void test_config_parser() {
     CHECK(cfg.global.offset == 10);
     CHECK(cfg.global.regex_error_style_id == 31);
     CHECK(cfg.global.use_rgb_format == true);
-    // Bug fix verified: regex_error_color converted RGB -> BGR when use_rgb_format=1!
     CHECK(cfg.global.regex_error_color == 0x332211u);
     CHECK(cfg.global.max_file_size == 5000000u);
 
@@ -82,22 +81,50 @@ void test_config_parser() {
     CHECK(py != nullptr);
     CHECK(py->rules.size() == 3);
 
-    // Rule 0: \b(self|cls)\b -> WordList, RGB 0x112233 -> BGR 0x332211, whitelist 3 & 6
     CHECK(py->rules[0].kind == eal::RuleKind::WordList);
     CHECK(py->rules[0].bgr_color == 0x332211u);
     CHECK(!py->rules[0].allowed_mask.test(1));
-    CHECK(py->rules[0].allowed_mask.test(3));   // whitelisted!
-    CHECK(py->rules[0].allowed_mask.test(6));   // whitelisted!
+    CHECK(py->rules[0].allowed_mask.test(3));
+    CHECK(py->rules[0].allowed_mask.test(6));
     CHECK(!py->rules[0].allowed_mask.test(12));
     CHECK(py->rules[0].allowed_mask.test(0));
 
-    // Rule 1: TODO -> Literal
     CHECK(py->rules[1].kind == eal::RuleKind::Literal);
     CHECK(py->rules[1].bgr_color == 0x00bb00u);
     CHECK(!py->rules[1].allowed_mask.test(3));
 
-    // Rule 2: \K regex -> ScintillaRegex fallback
     CHECK(py->rules[2].kind == eal::RuleKind::ScintillaRegex);
+}
+
+void test_global_rules_apply_everywhere() {
+    eal::test::MockNotepadPP npp;
+    eal::test::MockScintillaView v0, v1;
+
+    v0.set_text("# Heading 1\n## Heading 2\nHello \"quoted\" {{user}} *\n");
+    v0.first_visible_line = 0;
+    v0.lines_on_screen = 20;
+
+    // Document has "normal text" language, which has NO [normal text] section in config!
+    npp.buf_langs[1] = "normal text";
+    npp.buf_paths[1] = L"C:\\work\\notes.txt";
+    npp.dirs[L"C:\\Npp\\config\\EnhanceAnyLexer"] = true;
+    npp.files[L"C:\\Npp\\config\\EnhanceAnyLexer\\EnhanceAnyLexerConfig.ini"] =
+        "[global]\n"
+        "use_rgb_format=1\n"
+        "#8100FF = ^#\\s.*$\n"
+        "#FF7AD4 = ^##\\s.*$\n"
+        "#AA99EE = \"[^\"\\r\\n]*\"\n"
+        "#FFAAAA = \\{\\{user\\}\\}\n"
+        "#8100FF  = \\*\n";
+
+    eal::PluginEngine engine(npp, v0, v1);
+    engine.on_ready();
+
+    CHECK(engine.config().has_global_rules());
+    CHECK(engine.config().global_lexer.rules.size() == 5);
+    CHECK(engine.stats().style_passes == 1);
+    // Should match "quoted", {{user}}, * (and headings via regex)
+    CHECK(v0.fills.size() >= 3);
 }
 
 void test_fast_scanner() {
@@ -130,11 +157,10 @@ void test_fast_scanner() {
     out.clear();
     eal::scan_word_list("def foo(self, myself, CLS, cls_name): return self.x", r_words, out);
     CHECK(out.size() == 3);
-    CHECK(out[0].offset == 8 && out[0].length == 4);   // self
-    CHECK(out[1].offset == 22 && out[1].length == 3);  // CLS
-    CHECK(out[2].offset == 45 && out[2].length == 4);  // self
+    CHECK(out[0].offset == 8 && out[0].length == 4);
+    CHECK(out[1].offset == 22 && out[1].length == 3);
+    CHECK(out[2].offset == 45 && out[2].length == 4);
 
-    // Config color scanner
     std::vector<eal::ColorMatch> cmatches;
     eal::scan_config_colors("; 0xff0000 = comment\n0xff0050[3,6] = \\d+\n#123456 = foo\n255 = bar\n",
                             true, cmatches);
@@ -168,26 +194,22 @@ void test_engine_caching_and_incremental_scroll() {
     eal::PluginEngine engine(npp, v0, v1);
     engine.on_ready();
 
-    CHECK(engine.indicator_id() == 12);  // Allocated by Notepad++
+    CHECK(engine.indicator_id() == 12);
     CHECK(engine.stats().style_passes == 1);
-    CHECK(v0.fills.size() == 42);  // lines 0..20 inclusive = 21 lines * 2 matches
+    CHECK(v0.fills.size() == 42);
 
-    // 1. Pure selection / caret movement should be 100% skipped!
     const auto passes_before = engine.stats().style_passes;
     engine.on_update_ui(0, eal::sci::SC_UPDATE_SELECTION);
     engine.on_update_ui(0, eal::sci::SC_UPDATE_H_SCROLL);
     CHECK(engine.stats().style_passes == passes_before);
     CHECK(engine.stats().skipped_updates >= 2);
 
-    // 2. Smooth vertical scroll by 5 lines -> incremental delta styling!
     v0.first_visible_line = 5;
     const auto fills_before_scroll = v0.fill_calls;
     engine.on_update_ui(0, eal::sci::SC_UPDATE_V_SCROLL);
     CHECK(engine.stats().incremental_passes == 1);
-    // Only 5 newly exposed lines styled (10 matches), NOT all 21 lines (42 matches)!
     CHECK(v0.fill_calls - fills_before_scroll == 10);
 
-    // 3. Toggle disable -> clears all views; toggle re-enable -> immediately restyles!
     engine.cmd_toggle_enabled();
     CHECK(!engine.is_enabled());
     CHECK(v0.fills.empty());
@@ -202,7 +224,7 @@ void test_zero_length_regex_guard_and_live_preview() {
     eal::test::MockScintillaView v0, v1;
 
     v0.set_text("hello world\nfoo bar\n");
-    v0.styles[0] = 5;  // style ID 5 on 'h'
+    v0.styles[0] = 5;
 
     npp.single_view = false;
     npp.buf_langs[1] = "text";
@@ -212,16 +234,14 @@ void test_zero_length_regex_guard_and_live_preview() {
     npp.files[L"C:\\Npp\\config\\EnhanceAnyLexer\\EnhanceAnyLexerConfig.ini"] =
         "[global]\nfast_path=0\n"
         "[text]\n"
-        "0x00ff00 = a*\n";  // Zero-length matching regex! Must NOT hang!
+        "0x00ff00 = a*\n";
 
     eal::PluginEngine engine(npp, v0, v1);
     engine.on_ready();
-    CHECK(engine.stats().style_passes >= 1);  // Terminated cleanly without infinite loop!
+    CHECK(engine.stats().style_passes >= 1);
 
-    // Live regex error annotation test in split view (view 1 = config, view 0 = target)
     v1.set_text("[text]\n0xff0050[3, 6] = [unclosed(\n");
     engine.on_modified(1, 10, eal::sci::SC_MOD_INSERTTEXT);
-    // Error annotation should be placed on line 1 of config view (view 1) from target view (view 0)!
     CHECK(v1.eol_annotations.count(1) == 1);
     CHECK(!v1.eol_annotations[1].empty());
 }
@@ -231,6 +251,7 @@ void test_zero_length_regex_guard_and_live_preview() {
 int main() {
     test_color_and_mask();
     test_config_parser();
+    test_global_rules_apply_everywhere();
     test_fast_scanner();
     test_engine_caching_and_incremental_scroll();
     test_zero_length_regex_guard_and_live_preview();

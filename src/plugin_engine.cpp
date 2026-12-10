@@ -170,7 +170,6 @@ void PluginEngine::on_buffer_activated(std::uintptr_t buffer_id) {
     const bool is_cfg = (buffer_id != 0) && (npp_.get_buffer_filename(buffer_id) == config_file_path_);
 
     if (!is_cfg) {
-        // Clear any leftover live regex test annotations/indicators on the newly activated buffer
         auto& view = view_at(active_view);
         view.clear_annotations();
     }
@@ -204,7 +203,8 @@ void PluginEngine::on_update_ui(int view_idx, int updated_flags) {
     }
 
     auto& st = views_[view_idx];
-    if (!st.is_config_file && st.lexer == nullptr) {
+    const bool has_any_rules = config_.has_global_rules() || (st.lexer != nullptr && !st.lexer->rules.empty());
+    if (!st.is_config_file && !has_any_rules) {
         ++stats_.skipped_updates;
         return;
     }
@@ -213,8 +213,8 @@ void PluginEngine::on_update_ui(int view_idx, int updated_flags) {
     const bool v_scrolled      = (updated_flags & sci::SC_UPDATE_V_SCROLL) != 0;
     const bool force_all       = (updated_flags < 0);  // e.g. margin click / fold change
 
-    // Key performance optimization: ignore pure caret movement (SC_UPDATE_SELECTION)
-    // and horizontal scrolling (SC_UPDATE_H_SCROLL) when the viewport is already clean!
+    // Ignore pure caret movement (SC_UPDATE_SELECTION) and horizontal scrolling
+    // (SC_UPDATE_H_SCROLL) when the viewport is already clean.
     if (!st.dirty && !content_changed && !v_scrolled && !force_all) {
         ++stats_.skipped_updates;
         return;
@@ -259,7 +259,6 @@ PluginEngine::get_visible_range(const IScintillaView& view, int offset) const {
     const sci::Sci_Position first_vis = view.get_first_visible_line();
     const sci::Sci_Position lines_on_screen = view.get_lines_on_screen();
 
-    // Properly map display lines -> document lines (handles folding & word wrap without mixing spaces).
     sci::Sci_Position first_doc = view.doc_line_from_visible(first_vis);
     sci::Sci_Position last_doc = view.doc_line_from_visible(first_vis + lines_on_screen);
 
@@ -284,7 +283,10 @@ void PluginEngine::style_view(int view_idx, bool force_full) {
         style_config_view(view_idx, force_full);
         return;
     }
-    if (st.lexer == nullptr || st.lexer->rules.empty()) return;
+
+    const LexerConfig* global_lex = config_.has_global_rules() ? &config_.global_lexer : nullptr;
+    const LexerConfig* lang_lex = (st.lexer && !st.lexer->rules.empty()) ? st.lexer : nullptr;
+    if (!global_lex && !lang_lex) return;
 
     auto& view = view_at(view_idx);
     if (config_.global.max_file_size > 0) {
@@ -298,8 +300,7 @@ void PluginEngine::style_view(int view_idx, bool force_full) {
     const auto [start_pos, end_pos] = get_visible_range(view, config_.global.offset);
     if (end_pos <= start_pos) return;
 
-    // Incremental viewport optimization:
-    // If content didn't change and the new viewport is identical to the cached styled range, skip!
+    // Incremental viewport optimization
     if (!force_full && !st.dirty && st.styled_config_version == config_.version &&
         st.styled_start >= 0 && st.styled_end >= st.styled_start) {
         if (start_pos >= st.styled_start && end_pos <= st.styled_end) {
@@ -307,14 +308,20 @@ void PluginEngine::style_view(int view_idx, bool force_full) {
             return;
         }
 
-        // If overlapping (typical smooth scrolling), style only the newly exposed delta strip(s)!
         if (start_pos < st.styled_end && end_pos > st.styled_start) {
             ++stats_.incremental_passes;
             if (start_pos < st.styled_start) {
-                style_range(view, *st.lexer, start_pos, st.styled_start);
+                style_range(view, global_lex, lang_lex, start_pos, st.styled_start);
             }
             if (end_pos > st.styled_end) {
-                style_range(view, *st.lexer, st.styled_end, end_pos);
+                const sci::Sci_Position next_line = view.line_from_position(st.styled_end) + 1;
+                const sci::Sci_Position delta_start =
+                    (next_line < view.get_line_count())
+                        ? std::max(st.styled_end, view.position_from_line(next_line))
+                        : st.styled_end;
+                if (end_pos > delta_start) {
+                    style_range(view, global_lex, lang_lex, delta_start, end_pos);
+                }
             }
             st.styled_start = start_pos;
             st.styled_end = end_pos;
@@ -322,14 +329,15 @@ void PluginEngine::style_view(int view_idx, bool force_full) {
         }
     }
 
-    style_range(view, *st.lexer, start_pos, end_pos);
+    style_range(view, global_lex, lang_lex, start_pos, end_pos);
     st.dirty = false;
     st.styled_start = start_pos;
     st.styled_end = end_pos;
     st.styled_config_version = config_.version;
 }
 
-void PluginEngine::style_range(IScintillaView& view, const LexerConfig& lexer,
+void PluginEngine::style_range(IScintillaView& view, const LexerConfig* global_lexer,
+                               const LexerConfig* lang_lexer,
                                sci::Sci_Position start_pos, sci::Sci_Position end_pos) {
     const sci::Sci_Position range_len = end_pos - start_pos;
     if (range_len <= 0) return;
@@ -340,21 +348,36 @@ void PluginEngine::style_range(IScintillaView& view, const LexerConfig& lexer,
     view.set_indicator_current(indicator_id_);
     view.indicator_clear_range(start_pos, range_len);
 
-    // Acquire contiguous zero-copy pointer ONCE if any fast-path rules exist
+    const bool any_fast = (global_lexer && global_lexer->has_fast_rules) ||
+                          (lang_lexer && lang_lexer->has_fast_rules);
+    const bool any_regex = (global_lexer && global_lexer->has_regex_rules) ||
+                           (lang_lexer && lang_lexer->has_regex_rules);
+
     std::string_view buffer_sv;
-    const bool use_fast = config_.global.fast_path && lexer.has_fast_rules;
+    const bool use_fast = config_.global.fast_path && any_fast;
     if (use_fast) {
         if (const char* ptr = view.get_range_pointer(start_pos, range_len); ptr != nullptr) {
             buffer_sv = std::string_view(ptr, static_cast<std::size_t>(range_len));
         }
     }
 
-    // Set search flags ONCE if any Boost.Regex rules exist (or fast-path fallback needed)
-    if (lexer.has_regex_rules || !use_fast || buffer_sv.empty()) {
+    if (any_regex || !use_fast || buffer_sv.empty()) {
         view.set_search_flags(sci::SCFIND_REGEXP | sci::SCFIND_POSIX);
     }
 
     std::uint32_t last_color = 0xFFFFFFFFu;
+    if (global_lexer) {
+        apply_lexer_rules(view, *global_lexer, buffer_sv, use_fast, start_pos, end_pos, last_color);
+    }
+    if (lang_lexer) {
+        apply_lexer_rules(view, *lang_lexer, buffer_sv, use_fast, start_pos, end_pos, last_color);
+    }
+}
+
+void PluginEngine::apply_lexer_rules(IScintillaView& view, const LexerConfig& lexer,
+                                     std::string_view buffer_sv, bool use_fast,
+                                     sci::Sci_Position start_pos, sci::Sci_Position end_pos,
+                                     std::uint32_t& last_color) {
     auto apply_color = [&](std::uint32_t bgr) {
         if (bgr != last_color) {
             view.set_indicator_value(bgr);
@@ -398,7 +421,6 @@ void PluginEngine::style_range(IScintillaView& view, const LexerConfig& lexer,
 
             if (found_pos < 0 || found_pos >= end_pos) break;
 
-            // Zero-length match protection: prevents infinite loop freezes on patterns like `a*` or `\b`
             if (match_end <= found_pos) {
                 search_pos = found_pos + 1;
                 continue;
@@ -467,7 +489,6 @@ void PluginEngine::highlight_live_config_match(int config_view_idx, sci::Sci_Pos
     const sci::Sci_Position line_start = cfg_view.position_from_line(line);
     const sci::Sci_Position line_len = cfg_view.line_length(line);
 
-    // Clear previous live test indicators and annotations in the target view
     const sci::Sci_Position target_len = target_view.get_length();
     target_view.set_indicator_current(indicator_id_);
     if (target_len > 0) {
@@ -486,7 +507,6 @@ void PluginEngine::highlight_live_config_match(int config_view_idx, sci::Sci_Pos
         return;
     }
 
-    // Bound live preview to visible viewport + generous margin so editing config never hangs on 50MB files
     const auto [scan_start, scan_end] = get_visible_range(target_view, kLivePreviewLineMargin);
     if (scan_end <= scan_start) return;
 
@@ -501,7 +521,6 @@ void PluginEngine::highlight_live_config_match(int config_view_idx, sci::Sci_Pos
             search_pos, scan_end, parsed.regex, match_end);
 
         if (found_pos == -2) {
-            // Fixed bug from v1: read the Boost.Regex error message from `target_view` (where the search ran)!
             if (npp_version_ >= kNppVersionEolAnnotation) {
                 const std::string err = target_view.get_boost_regex_error();
                 if (!err.empty()) {

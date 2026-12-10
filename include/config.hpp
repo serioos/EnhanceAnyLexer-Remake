@@ -58,10 +58,12 @@ struct GlobalConfig {
 
 struct PluginConfig {
     GlobalConfig global{};
+    LexerConfig global_lexer{};  // Rules placed under [global] apply to all languages
     std::unordered_map<std::string, LexerConfig> lexers;
     std::uint64_t version = 0;
 
     [[nodiscard]] const LexerConfig* find_lexer(std::string_view lower_name) const noexcept;
+    [[nodiscard]] bool has_global_rules() const noexcept { return !global_lexer.rules.empty(); }
 };
 
 // Parse INI-style configuration text into `out` (zero-copy line scanning).

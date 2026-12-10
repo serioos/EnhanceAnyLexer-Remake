@@ -72,8 +72,13 @@ private:
     void initialize_config();
     void refresh_view_lexers();
     void style_view(int view_idx, bool force_full);
-    void style_range(IScintillaView& view, const LexerConfig& lexer,
+    void style_range(IScintillaView& view, const LexerConfig* global_lexer,
+                     const LexerConfig* lang_lexer,
                      sci::Sci_Position start_pos, sci::Sci_Position end_pos);
+    void apply_lexer_rules(IScintillaView& view, const LexerConfig& lexer,
+                           std::string_view buffer_sv, bool use_fast,
+                           sci::Sci_Position start_pos, sci::Sci_Position end_pos,
+                           std::uint32_t& last_color);
     void style_config_view(int view_idx, bool force_full);
     void highlight_live_config_match(int config_view_idx, sci::Sci_Position position);
     void clear_all_views();

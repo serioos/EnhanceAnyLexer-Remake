@@ -1,7 +1,7 @@
 #pragma once
 
-#define VER_VERSION                 2,0,0,0
-#define VER_VERSION_STR             "2.0.0.0"
+#define VER_VERSION                 2,0,1,0
+#define VER_VERSION_STR             "2.0.1.0"
 
 #define VER_COMPANYNAME_STR         "EnhanceAnyLexer Contributors"
 #define VER_FILEDESCRIPTION_STR     "High-performance lexer enhancer plugin for Notepad++"
