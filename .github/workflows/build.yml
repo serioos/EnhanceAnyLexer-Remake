@@ -1,0 +1,138 @@
+name: Build, Test & Release
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    name: Linux Unit Tests & Benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DEAL_BUILD_TESTS=ON
+
+      - name: Build tests & benchmarks
+        run: cmake --build build --parallel
+
+      - name: Run unit tests
+        run: ./build/eal_tests
+
+      - name: Run benchmarks
+        run: ./build/eal_bench
+
+  build-windows:
+    name: Windows MSVC (${{ matrix.arch_name }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch_name: x64
+            cmake_arch: x64
+            run_tests: true
+          - arch_name: x86
+            cmake_arch: Win32
+            run_tests: true
+          - arch_name: arm64
+            cmake_arch: ARM64
+            run_tests: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (${{ matrix.arch_name }})
+        run: >
+          cmake -B build
+          -A ${{ matrix.cmake_arch }}
+          -DEAL_BUILD_TESTS=${{ matrix.run_tests && 'ON' || 'OFF' }}
+
+      - name: Build Release (${{ matrix.arch_name }})
+        run: cmake --build build --config Release --parallel
+
+      - name: Run unit tests (${{ matrix.arch_name }})
+        if: matrix.run_tests
+        run: .\build\Release\eal_tests.exe
+
+      - name: Verify DLL output
+        shell: pwsh
+        run: |
+          $dll = "build\Release\EnhanceAnyLexer.dll"
+          if (-not (Test-Path $dll)) { throw "DLL not found: $dll" }
+          Get-Item $dll | Select-Object Name, Length
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/EnhanceAnyLexer | Out-Null
+          Copy-Item build\Release\EnhanceAnyLexer.dll dist\EnhanceAnyLexer\
+          Copy-Item LICENSE, README.md dist\EnhanceAnyLexer\
+          Compress-Archive -Path dist\EnhanceAnyLexer -DestinationPath "EnhanceAnyLexer-${{ matrix.arch_name }}.zip" -Force
+
+      - name: Upload artifact (${{ matrix.arch_name }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: EnhanceAnyLexer-win-${{ matrix.arch_name }}
+          path: EnhanceAnyLexer-${{ matrix.arch_name }}.zip
+          if-no-files-found: error
+
+  build-mingw:
+    name: MinGW-w64 Cross-Compile (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64
+
+      - name: Build x64 DLL
+        run: make dll
+
+      - name: Verify DLL exports
+        run: |
+          x86_64-w64-mingw32-objdump -p prebuilt/x64/EnhanceAnyLexer.dll | grep -E "DLL Name:|beNotified|getFuncsArray|getName|isUnicode|messageProc|setInfo"
+
+      - name: Upload MinGW artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EnhanceAnyLexer-mingw-x64
+          path: prebuilt/x64/EnhanceAnyLexer.dll
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [ test-linux, build-windows, build-mingw ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: EnhanceAnyLexer-win-*
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: artifacts
+        run: sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
