@@ -7,6 +7,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 #include <algorithm>
@@ -203,7 +206,7 @@ bool Win32NotepadPP::write_file_utf8(const std::wstring& path, std::string_view 
     while (total_written < total_size) {
         const std::size_t remaining = total_size - total_written;
         const DWORD to_write = static_cast<DWORD>(
-            std::min<std::size_t>(remaining, std::numeric_limits<DWORD>::max()));
+            (std::min<std::size_t>)(remaining, (std::numeric_limits<DWORD>::max)()));
         DWORD chunk = 0;
         if (!::WriteFile(h, content.data() + total_written, to_write, &chunk, nullptr) || chunk == 0) {
             ::CloseHandle(h);

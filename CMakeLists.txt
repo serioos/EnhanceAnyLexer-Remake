@@ -21,10 +21,13 @@ add_library(eal_core STATIC
 target_include_directories(eal_core PUBLIC include)
 
 if(MSVC)
-    target_compile_definitions(eal_core PUBLIC UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_compile_definitions(eal_core PUBLIC UNICODE _UNICODE NOMINMAX _CRT_SECURE_NO_WARNINGS)
     target_compile_options(eal_core PRIVATE
         /W4 /permissive-
         $<$<NOT:$<CONFIG:Debug>>:/O2 /GL>
+    )
+    target_link_options(eal_core INTERFACE
+        $<$<NOT:$<CONFIG:Debug>>:/LTCG>
     )
 else()
     target_compile_options(eal_core PRIVATE
