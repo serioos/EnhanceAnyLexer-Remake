@@ -3,18 +3,15 @@
 #include "color_utils.hpp"
 #include "fast_scanner.hpp"
 
-#include <algorithm>
-#include <cctype>
-
 namespace eal {
 
 namespace {
 
 [[nodiscard]] constexpr std::string_view trim_sv(std::string_view sv) noexcept {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
         sv.remove_prefix(1);
     }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) {
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
         sv.remove_suffix(1);
     }
     return sv;
@@ -53,6 +50,7 @@ void finalize_lexer(LexerConfig& lexer, bool use_rgb_format) {
         rule.allowed_mask = base_allowed | rule.whitelist_mask;
         rule.allow_all_styles = rule.allowed_mask.all_set();
         rule.skip_rule = rule.allowed_mask.none_set();
+        rule.runtime_invalid = false;
 
         classify_rule(rule);
         if (rule.kind == RuleKind::ScintillaRegex) {
@@ -61,14 +59,15 @@ void finalize_lexer(LexerConfig& lexer, bool use_rgb_format) {
             lexer.has_fast_rules = true;
         }
     }
+
+    build_merged_word_groups(lexer);
 }
 
 }  // namespace
 
 const LexerConfig* PluginConfig::find_lexer(std::string_view lower_name) const noexcept {
     if (lower_name.empty()) return nullptr;
-    const std::string key(lower_name);
-    if (auto it = lexers.find(key); it != lexers.end()) {
+    if (auto it = lexers.find(lower_name); it != lexers.end()) {
         return &it->second;
     }
     return nullptr;
@@ -90,6 +89,8 @@ bool parse_rule_line(std::string_view line, bool use_rgb_format, ParsedRuleLine&
     if (lb != std::string_view::npos) {
         const std::size_t rb = lhs.find(']', lb + 1);
         if (rb == std::string_view::npos) return false;
+        // Reject trailing non-whitespace characters after ']' before '='
+        if (!trim_sv(lhs.substr(rb + 1)).empty()) return false;
         parse_style_list(lhs.substr(lb + 1, rb - lb - 1), out.whitelist_mask);
         lhs = trim_sv(lhs.substr(0, lb));
     }
@@ -124,10 +125,12 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
 
     auto commit_lexer = [&]() {
         if (section == SectionKind::Lexer && !current_lexer.name.empty()) {
-            auto [it, inserted] = out.lexers.emplace(current_lexer.name, std::move(current_lexer));
+            // Use try_emplace so current_lexer is NOT moved-from when the section already exists.
+            auto [it, inserted] = out.lexers.try_emplace(current_lexer.name, std::move(current_lexer));
             if (!inserted) {
                 auto& existing = it->second;
                 existing.excluded_mask = existing.excluded_mask | current_lexer.excluded_mask;
+                existing.rules.reserve(existing.rules.size() + current_lexer.rules.size());
                 for (auto& r : current_lexer.rules) {
                     existing.rules.push_back(std::move(r));
                 }
@@ -176,6 +179,11 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
             continue;
         }
 
+        // Strict INI section scoping: ignore key/value lines outside any valid section
+        if (section == SectionKind::None) {
+            continue;
+        }
+
         const std::size_t eq_pos = line.find('=');
         if (eq_pos == std::string_view::npos || eq_pos == 0) {
             continue;
@@ -184,7 +192,7 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
         const std::string_view key = trim_sv(line.substr(0, eq_pos));
         const std::string_view val = trim_sv(line.substr(eq_pos + 1));
 
-        if (section == SectionKind::Global || section == SectionKind::None) {
+        if (section == SectionKind::Global) {
             if (key == "indicator_id") {
                 if (auto v = parse_int(val); v.has_value() && *v >= 0 && *v <= 35) {
                     out.global.indicator_id = *v;
@@ -211,7 +219,7 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
                     out.global.fast_path = (*v != 0);
                 }
             } else if (key == "max_file_size") {
-                if (auto v = parse_int(val); v.has_value() && *v >= 0) {
+                if (auto v = parse_uint64(val); v.has_value()) {
                     out.global.max_file_size = static_cast<std::size_t>(*v);
                 }
             } else if (key == "excluded_styles") {
@@ -234,12 +242,12 @@ void parse_config_text(std::string_view content, PluginConfig& out) {
 
     commit_lexer();
 
+    // Only convert regex_error_color from RGB to BGR if explicitly overridden by the user
+    // (the built-in default 0x756ce0 is already in BGR format).
     if (has_error_color_override) {
         out.global.regex_error_color = out.global.use_rgb_format
                                            ? rgb_to_bgr(raw_error_color)
                                            : raw_error_color;
-    } else if (out.global.use_rgb_format) {
-        out.global.regex_error_color = rgb_to_bgr(out.global.regex_error_color);
     }
 
     finalize_lexer(out.global_lexer, out.global.use_rgb_format);

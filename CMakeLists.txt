@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 cmake_policy(SET CMP0091 NEW)
 
-project(EnhanceAnyLexer VERSION 2.0.0 LANGUAGES CXX)
+project(EnhanceAnyLexer VERSION 2.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,9 +22,15 @@ target_include_directories(eal_core PUBLIC include)
 
 if(MSVC)
     target_compile_definitions(eal_core PUBLIC UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
-    target_compile_options(eal_core PRIVATE /W4 /O2 /GL /permissive-)
+    target_compile_options(eal_core PRIVATE
+        /W4 /permissive-
+        $<$<NOT:$<CONFIG:Debug>>:/O2 /GL>
+    )
 else()
-    target_compile_options(eal_core PRIVATE -Wall -Wextra -Wpedantic -O3)
+    target_compile_options(eal_core PRIVATE
+        -Wall -Wextra -Wpedantic
+        $<$<NOT:$<CONFIG:Debug>>:-O3>
+    )
 endif()
 
 if(WIN32)
@@ -39,8 +45,13 @@ if(WIN32)
         OUTPUT_NAME "EnhanceAnyLexer"
     )
     if(MSVC)
-        target_compile_options(EnhanceAnyLexer PRIVATE /W4 /O2 /GL /permissive-)
-        target_link_options(EnhanceAnyLexer PRIVATE /LTCG /OPT:REF /OPT:ICF)
+        target_compile_options(EnhanceAnyLexer PRIVATE
+            /W4 /permissive-
+            $<$<NOT:$<CONFIG:Debug>>:/O2 /GL>
+        )
+        target_link_options(EnhanceAnyLexer PRIVATE
+            $<$<NOT:$<CONFIG:Debug>>:/LTCG /OPT:REF /OPT:ICF>
+        )
     elseif(MINGW)
         target_compile_definitions(EnhanceAnyLexer PRIVATE UNICODE _UNICODE)
         target_link_options(EnhanceAnyLexer PRIVATE

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -14,15 +15,27 @@ namespace eal {
     return (b << 16) | (g << 8) | r;
 }
 
+namespace detail {
+
+[[nodiscard]] constexpr bool is_ascii_ws(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+[[nodiscard]] constexpr std::string_view trim_ascii_ws(std::string_view sv) noexcept {
+    while (!sv.empty() && is_ascii_ws(sv.front())) sv.remove_prefix(1);
+    while (!sv.empty() && is_ascii_ws(sv.back())) sv.remove_suffix(1);
+    return sv;
+}
+
+}  // namespace detail
+
 // Zero-allocation color parser supporting:
 //   - Hex with 0x / 0X prefix (e.g., 0xff0050)
 //   - Hex with # prefix (e.g., #ff0050, or 3-digit shorthand #f05 -> #ff0055)
 //   - Pure decimal (e.g., 2550, 0..16777215)
 // Returns std::nullopt on invalid input or out-of-range (> 0xFFFFFF).
 [[nodiscard]] constexpr std::optional<std::uint32_t> parse_color(std::string_view sv) noexcept {
-    // Trim leading/trailing ASCII whitespace
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+    sv = detail::trim_ascii_ws(sv);
     if (sv.empty()) return std::nullopt;
 
     bool is_hex = false;
@@ -74,10 +87,9 @@ namespace eal {
     return val;
 }
 
-// Parse a non-negative integer (trimmed).
+// Parse a signed 32-bit integer (trimmed), including INT_MIN (-2147483648).
 [[nodiscard]] constexpr std::optional<int> parse_int(std::string_view sv) noexcept {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+    sv = detail::trim_ascii_ws(sv);
     if (sv.empty()) return std::nullopt;
 
     bool neg = false;
@@ -87,13 +99,34 @@ namespace eal {
         if (sv.empty()) return std::nullopt;
     }
 
-    std::int64_t val = 0;
+    const std::uint64_t limit = neg ? 2147483648ULL : 2147483647ULL;
+    std::uint64_t val = 0;
     for (char c : sv) {
         if (c < '0' || c > '9') return std::nullopt;
-        val = val * 10 + (c - '0');
-        if (val > 2147483647LL) return std::nullopt;
+        val = val * 10ULL + static_cast<std::uint64_t>(c - '0');
+        if (val > limit) return std::nullopt;
     }
-    return static_cast<int>(neg ? -val : val);
+    if (neg) {
+        if (val == 2147483648ULL) return std::numeric_limits<int>::min();
+        return -static_cast<int>(val);
+    }
+    return static_cast<int>(val);
+}
+
+// Parse an unsigned 64-bit integer (trimmed) with overflow checking.
+[[nodiscard]] constexpr std::optional<std::uint64_t> parse_uint64(std::string_view sv) noexcept {
+    sv = detail::trim_ascii_ws(sv);
+    if (sv.empty()) return std::nullopt;
+
+    constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t val = 0;
+    for (char c : sv) {
+        if (c < '0' || c > '9') return std::nullopt;
+        const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+        if (val > (kMax - digit) / 10ULL) return std::nullopt;
+        val = val * 10ULL + digit;
+    }
+    return val;
 }
 
 }  // namespace eal

@@ -39,7 +39,7 @@ struct EngineStats {
 
 class PluginEngine {
 public:
-    PluginEngine(INotepadPP& npp, IScintillaView& view0, IScintillaView& view1) noexcept;
+    PluginEngine(INotepadPP& npp, IScintillaView& view0, IScintillaView& view1);
 
     void set_disable_menu_cmd_id(int cmd_id) noexcept { disable_cmd_id_ = cmd_id; }
 
@@ -68,6 +68,10 @@ public:
     [[nodiscard]] const EngineStats& stats() const noexcept { return stats_; }
     [[nodiscard]] const ViewState& view_state(int idx) const noexcept { return views_[idx & 1]; }
 
+    // Version helper exposed for unit testing
+    [[nodiscard]] static bool supports_eol_annotations(std::uintptr_t npp_version) noexcept;
+    [[nodiscard]] static bool supports_allocate_indicator(std::uintptr_t npp_version) noexcept;
+
 private:
     void initialize_config();
     void refresh_view_lexers();
@@ -76,9 +80,9 @@ private:
                      const LexerConfig* lang_lexer,
                      sci::Sci_Position start_pos, sci::Sci_Position end_pos);
     void apply_lexer_rules(IScintillaView& view, const LexerConfig& lexer,
-                           std::string_view buffer_sv, bool use_fast,
+                           std::string_view buffer_sv, bool use_fast, bool text_is_ascii,
                            sci::Sci_Position start_pos, sci::Sci_Position end_pos,
-                           std::uint32_t& last_color);
+                           std::uint32_t& last_color, bool& search_flags_set);
     void style_config_view(int view_idx, bool force_full);
     void highlight_live_config_match(int config_view_idx, sci::Sci_Position position);
     void clear_all_views();
@@ -104,12 +108,20 @@ private:
     std::uintptr_t npp_version_ = 0;
     int allocated_indicator_id_ = -1;
     int indicator_id_ = 0;
+    bool indicator_initialized_ = false;
     int disable_cmd_id_ = 0;
     bool plugin_enabled_ = true;
     bool same_document_in_both_views_ = false;
+    bool has_live_preview_annotations_ = false;
+
+    // Track last live-preview target range so keystrokes don't clear entire 50 MB documents
+    int live_preview_target_view_ = -1;
+    sci::Sci_Position live_preview_start_ = 0;
+    sci::Sci_Position live_preview_end_ = 0;
 
     // Reusable scratch buffers (zero heap allocations during hot styling passes)
     std::vector<MatchSpan> match_scratch_;
+    std::vector<RuleMatchSpan> group_match_scratch_;
     std::vector<ColorMatch> color_scratch_;
 };
 

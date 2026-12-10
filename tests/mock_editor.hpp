@@ -27,6 +27,7 @@ public:
     std::vector<int> styles;  // per-byte lexer style ID (defaults to 0 if shorter than text)
     sci::Sci_Position first_visible_line = 0;
     sci::Sci_Position lines_on_screen = 40;
+    int eol_mode = sci::SC_EOL_CRLF;
 
     int current_indicator = 0;
     std::uint32_t current_indicator_value = 0;
@@ -95,14 +96,31 @@ public:
     }
 
     sci::Sci_Position line_length(sci::Sci_Position doc_line) const override {
-        if (line_starts_.empty()) return 0;
-        const sci::Sci_Position s = position_from_line(doc_line);
+        if (line_starts_.empty() || doc_line < 0 ||
+            static_cast<std::size_t>(doc_line) >= line_starts_.size()) {
+            return 0;
+        }
         const std::size_t idx = static_cast<std::size_t>(doc_line);
+        const sci::Sci_Position s = line_starts_[idx];
         const sci::Sci_Position e = (idx + 1 < line_starts_.size())
                                         ? line_starts_[idx + 1]
                                         : static_cast<sci::Sci_Position>(text.size());
         return e - s;
     }
+
+    sci::Sci_Position position_after(sci::Sci_Position pos) const override {
+        if (pos < 0) return 0;
+        std::size_t p = static_cast<std::size_t>(pos);
+        if (p >= text.size()) return static_cast<sci::Sci_Position>(text.size());
+        ++p;
+        // Skip UTF-8 continuation bytes (10xxxxxx)
+        while (p < text.size() && (static_cast<unsigned char>(text[p]) & 0xC0u) == 0x80u) {
+            ++p;
+        }
+        return static_cast<sci::Sci_Position>(p);
+    }
+
+    int get_eol_mode() const override { return eol_mode; }
 
     int get_style_at(sci::Sci_Position pos) const override {
         ++const_cast<MockScintillaView*>(this)->style_at_calls;
@@ -123,11 +141,29 @@ public:
 
     void indicator_clear_range(sci::Sci_Position start, sci::Sci_Position length) override {
         ++clear_calls;
+        if (length <= 0) return;
         const sci::Sci_Position end = start + length;
-        fills.erase(std::remove_if(fills.begin(), fills.end(), [&](const IndicatorFill& f) {
-            return f.indicator_id == current_indicator &&
-                   f.start >= start && (f.start + f.length) <= end;
-        }), fills.end());
+        std::vector<IndicatorFill> next;
+        next.reserve(fills.size());
+        for (const auto& f : fills) {
+            if (f.indicator_id != current_indicator) {
+                next.push_back(f);
+                continue;
+            }
+            const sci::Sci_Position f_end = f.start + f.length;
+            if (f_end <= start || f.start >= end) {
+                next.push_back(f);
+            } else {
+                // Trim partially overlapping fills
+                if (f.start < start) {
+                    next.push_back(IndicatorFill{f.indicator_id, f.bgr_color, f.start, start - f.start});
+                }
+                if (f_end > end) {
+                    next.push_back(IndicatorFill{f.indicator_id, f.bgr_color, end, f_end - end});
+                }
+            }
+        }
+        fills = std::move(next);
     }
 
     void indicator_fill_range(sci::Sci_Position start, sci::Sci_Position length) override {
@@ -219,7 +255,7 @@ public:
     int current_view = 0;
     std::uintptr_t active_buf[2] = {1, 2};
     bool single_view = true;
-    std::uintptr_t npp_version = 0x80500;
+    std::uintptr_t npp_version = (8u << 16) | 560u;  // Notepad++ 8.5.6 (0x80230)
     int allocated_indicator = 12;
     bool allow_allocate_indicator = true;
     std::wstring config_dir = L"C:\\Npp\\config";
@@ -230,6 +266,7 @@ public:
     std::map<std::wstring, bool> dirs;
     std::map<int, bool> menu_checks;
     std::vector<std::wstring> messages;
+    int move_to_other_view_calls = 0;
 
     int get_current_view() const override { return current_view; }
     std::uintptr_t get_current_buffer_id() const override { return active_buf[current_view & 1]; }
@@ -258,7 +295,9 @@ public:
         self->buf_paths[99] = path;
         self->active_buf[self->current_view & 1] = 99;
     }
-    void move_to_other_view() const override {}
+    void move_to_other_view() const override {
+        ++const_cast<MockNotepadPP*>(this)->move_to_other_view_calls;
+    }
     void check_menu(int cmd_id, bool checked) const override {
         const_cast<MockNotepadPP*>(this)->menu_checks[cmd_id] = checked;
     }

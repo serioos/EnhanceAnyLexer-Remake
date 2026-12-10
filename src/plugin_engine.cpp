@@ -10,9 +10,7 @@ namespace eal {
 
 namespace {
 
-inline constexpr std::uintptr_t kNppVersionAllocateIndicator = 0x80230;  // Notepad++ 8.5.6+
-inline constexpr std::uintptr_t kNppVersionEolAnnotation     = 0x80021;  // Notepad++ 8.2.1+
-inline constexpr int kLivePreviewLineMargin                  = 200;
+inline constexpr int kLivePreviewLineMargin = 200;
 
 [[nodiscard]] std::wstring join_path(const std::wstring& dir, const wchar_t* name) {
     if (dir.empty()) return name;
@@ -29,11 +27,58 @@ inline constexpr int kLivePreviewLineMargin                  = 200;
     return out;
 }
 
+// Case-insensitive Windows path comparison normalizing '/' and '\'.
+[[nodiscard]] bool paths_equal_ci(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        wchar_t ca = a[i];
+        wchar_t cb = b[i];
+        if (ca == L'/') ca = L'\\';
+        if (cb == L'/') cb = L'\\';
+        if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca + (L'a' - L'A'));
+        if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb + (L'a' - L'A'));
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+// Escape regex metacharacters in a language name (e.g. "c++", "c#", "vb.net").
+[[nodiscard]] std::string escape_regex_literal(std::string_view sv) {
+    constexpr std::string_view kMetas = ".^$*+?()[]{}\\|";
+    std::string out;
+    out.reserve(sv.size() + 8);
+    for (char c : sv) {
+        if (kMetas.find(c) != std::string_view::npos) {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
 }  // namespace
 
-PluginEngine::PluginEngine(INotepadPP& npp, IScintillaView& view0, IScintillaView& view1) noexcept
+bool PluginEngine::supports_allocate_indicator(std::uintptr_t npp_version) noexcept {
+    const unsigned major = static_cast<unsigned>((npp_version >> 16) & 0xFFFFu);
+    const unsigned minor = static_cast<unsigned>(npp_version & 0xFFFFu);
+    if (major != 8) return major > 8;
+    // Notepad++ 8.5.6+ supports NPPM_ALLOCATEINDICATOR and ADD_ZERO_PADDING (8.5.6 -> 560).
+    return minor >= 560;
+}
+
+bool PluginEngine::supports_eol_annotations(std::uintptr_t npp_version) noexcept {
+    const unsigned major = static_cast<unsigned>((npp_version >> 16) & 0xFFFFu);
+    const unsigned minor = static_cast<unsigned>(npp_version & 0xFFFFu);
+    if (major != 8) return major > 8;
+    // Notepad++ 8.2.1..8.4.0 ignore ADD_ZERO_PADDING (8.2.1 -> 21, 8.4.0 -> 4);
+    // Notepad++ 8.4.1+ zero-pads LOWORD to 3 decimal digits (8.4.1 -> 410).
+    return minor >= 210 || (minor >= 21 && minor < 100) || minor == 4;
+}
+
+PluginEngine::PluginEngine(INotepadPP& npp, IScintillaView& view0, IScintillaView& view1)
     : npp_(npp), view0_(view0), view1_(view1) {
     match_scratch_.reserve(256);
+    group_match_scratch_.reserve(256);
     color_scratch_.reserve(64);
 }
 
@@ -61,7 +106,7 @@ void PluginEngine::on_ready() {
         npp_.check_menu(disable_cmd_id_, false);
     }
 
-    if (npp_version_ >= kNppVersionAllocateIndicator) {
+    if (supports_allocate_indicator(npp_version_)) {
         int id = -1;
         if (npp_.allocate_indicator(id) && id >= 0) {
             allocated_indicator_id_ = id;
@@ -96,9 +141,18 @@ void PluginEngine::initialize_config() {
     }
 
     // Prefer Notepad++-allocated indicator ID; fall back to configured ID.
-    indicator_id_ = (allocated_indicator_id_ >= 0)
-                        ? allocated_indicator_id_
-                        : config_.global.indicator_id;
+    const int next_indicator_id = (allocated_indicator_id_ >= 0)
+                                      ? allocated_indicator_id_
+                                      : config_.global.indicator_id;
+
+    // If the active indicator ID changed (e.g. user changed fallback indicator_id),
+    // clear highlights from the old indicator before switching.
+    if (indicator_initialized_ && next_indicator_id != indicator_id_) {
+        clear_all_views();
+    }
+    indicator_id_ = next_indicator_id;
+    indicator_initialized_ = true;
+    live_preview_target_view_ = -1;
 
     // Configure indicator and error style on both views (without touching indicator_id + 1!).
     for (int v = 0; v < 2; ++v) {
@@ -130,12 +184,11 @@ void PluginEngine::refresh_view_lexers() {
         st.buffer_id = ids[v];
 
         const bool was_config = st.is_config_file;
-        st.is_config_file = (ids[v] != 0) && (npp_.get_buffer_filename(ids[v]) == config_file_path_);
+        st.is_config_file = (ids[v] != 0) &&
+                            paths_equal_ci(npp_.get_buffer_filename(ids[v]), config_file_path_);
 
         if (st.is_config_file) {
             st.lexer = nullptr;
-            view_at(v).set_style_fore_italic(config_.global.regex_error_style_id,
-                                             config_.global.regex_error_color);
         } else {
             if (was_config) {
                 view_at(v).clear_eol_annotations();
@@ -154,7 +207,7 @@ void PluginEngine::refresh_view_lexers() {
 }
 
 void PluginEngine::on_file_saved(std::uintptr_t buffer_id) {
-    if (buffer_id != 0 && npp_.get_buffer_filename(buffer_id) == config_file_path_) {
+    if (buffer_id != 0 && paths_equal_ci(npp_.get_buffer_filename(buffer_id), config_file_path_)) {
         on_config_file_saved();
     }
 }
@@ -167,16 +220,23 @@ void PluginEngine::on_buffer_activated(std::uintptr_t buffer_id) {
     if (!plugin_enabled_) return;
 
     const int active_view = npp_.get_current_view() == 1 ? 1 : 0;
-    const bool is_cfg = (buffer_id != 0) && (npp_.get_buffer_filename(buffer_id) == config_file_path_);
+    const bool is_cfg = (buffer_id != 0) &&
+                        paths_equal_ci(npp_.get_buffer_filename(buffer_id), config_file_path_);
 
-    if (!is_cfg) {
-        auto& view = view_at(active_view);
-        view.clear_annotations();
+    if (!is_cfg && has_live_preview_annotations_) {
+        view_at(active_view).clear_annotations();
+        has_live_preview_annotations_ = false;
     }
 
     refresh_view_lexers();
     views_[active_view].invalidate();
     style_view(active_view, true);
+
+    // If the inactive view also changed buffer/lexer (e.g. tab moved between views), restyle it.
+    const int other_view = 1 - active_view;
+    if (!npp_.is_single_view() && views_[other_view].dirty) {
+        style_view(other_view, true);
+    }
 }
 
 void PluginEngine::on_language_changed(std::uintptr_t /*buffer_id*/) {
@@ -193,13 +253,19 @@ void PluginEngine::on_update_ui(int view_idx, int updated_flags) {
     if (!plugin_enabled_) return;
     view_idx = (view_idx == 1) ? 1 : 0;
 
-    // Cloned view guard: skip content/styling echo notifications on the inactive clone,
-    // while still allowing independent scrolling of the inactive view.
-    if ((npp_.get_current_view() != view_idx) &&
+    // Cloned view guard: skip redundant content echo on the inactive clone ONLY when
+    // its visible range is already covered by the active view's styled range.
+    const int active_view = npp_.get_current_view() == 1 ? 1 : 0;
+    if ((active_view != view_idx) &&
         same_document_in_both_views_ &&
         ((updated_flags & sci::SC_UPDATE_CONTENT) != 0)) {
-        ++stats_.skipped_updates;
-        return;
+        const auto& active_st = views_[active_view];
+        const auto [vis_start, vis_end] = get_visible_range(view_at(view_idx), config_.global.offset);
+        if (!active_st.dirty && active_st.styled_start >= 0 &&
+            vis_start >= active_st.styled_start && vis_end <= active_st.styled_end) {
+            ++stats_.skipped_updates;
+            return;
+        }
     }
 
     auto& st = views_[view_idx];
@@ -230,6 +296,10 @@ void PluginEngine::on_update_ui(int view_idx, int updated_flags) {
 void PluginEngine::on_modified(int view_idx, sci::Sci_Position position, int modification_type) {
     if (!plugin_enabled_) return;
     view_idx = (view_idx == 1) ? 1 : 0;
+
+    if ((modification_type & sci::SC_MOD_CHANGEFOLD) != 0) {
+        views_[view_idx].invalidate();
+    }
 
     const bool text_changed = (modification_type & (sci::SC_MOD_INSERTTEXT | sci::SC_MOD_DELETETEXT)) != 0;
     if (!text_changed) return;
@@ -308,7 +378,13 @@ void PluginEngine::style_view(int view_idx, bool force_full) {
             return;
         }
 
-        if (start_pos < st.styled_end && end_pos > st.styled_start) {
+        // Only split into incremental delta slices when no multi-line regex rules
+        // (or offset margin) could span across the seam between old and new ranges.
+        const bool any_regex = (global_lex && global_lex->has_regex_rules) ||
+                               (lang_lex && lang_lex->has_regex_rules);
+        const bool allow_delta = !any_regex && config_.global.offset == 0;
+
+        if (allow_delta && start_pos < st.styled_end && end_pos > st.styled_start) {
             ++stats_.incremental_passes;
             if (start_pos < st.styled_start) {
                 style_range(view, global_lex, lang_lex, start_pos, st.styled_start);
@@ -323,8 +399,9 @@ void PluginEngine::style_view(int view_idx, bool force_full) {
                     style_range(view, global_lex, lang_lex, delta_start, end_pos);
                 }
             }
-            st.styled_start = start_pos;
-            st.styled_end = end_pos;
+            // Retain the union of already-styled lines so scrolling back is zero-cost.
+            st.styled_start = std::min(st.styled_start, start_pos);
+            st.styled_end = std::max(st.styled_end, end_pos);
             return;
         }
     }
@@ -350,8 +427,6 @@ void PluginEngine::style_range(IScintillaView& view, const LexerConfig* global_l
 
     const bool any_fast = (global_lexer && global_lexer->has_fast_rules) ||
                           (lang_lexer && lang_lexer->has_fast_rules);
-    const bool any_regex = (global_lexer && global_lexer->has_regex_rules) ||
-                           (lang_lexer && lang_lexer->has_regex_rules);
 
     std::string_view buffer_sv;
     const bool use_fast = config_.global.fast_path && any_fast;
@@ -361,23 +436,24 @@ void PluginEngine::style_range(IScintillaView& view, const LexerConfig* global_l
         }
     }
 
-    if (any_regex || !use_fast || buffer_sv.empty()) {
-        view.set_search_flags(sci::SCFIND_REGEXP | sci::SCFIND_POSIX);
-    }
+    const bool text_is_ascii = !buffer_sv.empty() && !has_non_ascii(buffer_sv);
+    bool search_flags_set = false;
 
     std::uint32_t last_color = 0xFFFFFFFFu;
     if (global_lexer) {
-        apply_lexer_rules(view, *global_lexer, buffer_sv, use_fast, start_pos, end_pos, last_color);
+        apply_lexer_rules(view, *global_lexer, buffer_sv, use_fast, text_is_ascii,
+                          start_pos, end_pos, last_color, search_flags_set);
     }
     if (lang_lexer) {
-        apply_lexer_rules(view, *lang_lexer, buffer_sv, use_fast, start_pos, end_pos, last_color);
+        apply_lexer_rules(view, *lang_lexer, buffer_sv, use_fast, text_is_ascii,
+                          start_pos, end_pos, last_color, search_flags_set);
     }
 }
 
 void PluginEngine::apply_lexer_rules(IScintillaView& view, const LexerConfig& lexer,
-                                     std::string_view buffer_sv, bool use_fast,
+                                     std::string_view buffer_sv, bool use_fast, bool text_is_ascii,
                                      sci::Sci_Position start_pos, sci::Sci_Position end_pos,
-                                     std::uint32_t& last_color) {
+                                     std::uint32_t& last_color, bool& search_flags_set) {
     auto apply_color = [&](std::uint32_t bgr) {
         if (bgr != last_color) {
             view.set_indicator_value(bgr);
@@ -385,13 +461,45 @@ void PluginEngine::apply_lexer_rules(IScintillaView& view, const LexerConfig& le
         }
     };
 
-    for (const auto& rule : lexer.rules) {
-        if (rule.skip_rule || rule.pattern.empty()) continue;
+    const std::size_t num_rules = lexer.rules.size();
+    std::size_t group_idx = 0;
 
-        const bool run_fast = use_fast && !buffer_sv.empty() && rule.kind != RuleKind::ScintillaRegex;
-        if (run_fast) {
+    for (std::size_t r = 0; r < num_rules; ++r) {
+        // Fast single-pass merged WordList group (only when viewport is pure ASCII so \b matches Boost.Regex)
+        while (group_idx < lexer.word_groups.size() && lexer.word_groups[group_idx].end_rule <= r) {
+            ++group_idx;
+        }
+        if (use_fast && text_is_ascii &&
+            group_idx < lexer.word_groups.size() &&
+            lexer.word_groups[group_idx].start_rule == r) {
+            const auto& grp = lexer.word_groups[group_idx];
+            group_match_scratch_.clear();
+            scan_merged_word_group(buffer_sv, grp, group_match_scratch_);
+
+            for (const auto& m : group_match_scratch_) {
+                const auto& matched_rule = lexer.rules[m.rule_idx];
+                const sci::Sci_Position match_pos = start_pos + static_cast<sci::Sci_Position>(m.offset);
+                if (matched_rule.allow_all_styles ||
+                    matched_rule.allowed_mask.test(view.get_style_at(match_pos))) {
+                    apply_color(matched_rule.bgr_color);
+                    view.indicator_fill_range(match_pos, static_cast<sci::Sci_Position>(m.length));
+                    ++stats_.fast_matches;
+                }
+            }
+            r = grp.end_rule - 1;
+            ++group_idx;
+            continue;
+        }
+
+        const auto& rule = lexer.rules[r];
+        if (rule.skip_rule || rule.runtime_invalid || rule.pattern.empty()) continue;
+
+        const bool can_fast_literal = use_fast && !buffer_sv.empty() && rule.kind == RuleKind::Literal;
+        const bool can_fast_words   = use_fast && text_is_ascii && rule.kind == RuleKind::WordList;
+
+        if (can_fast_literal || can_fast_words) {
             match_scratch_.clear();
-            if (rule.kind == RuleKind::Literal) {
+            if (can_fast_literal) {
                 scan_literal(buffer_sv, rule, match_scratch_);
             } else {
                 scan_word_list(buffer_sv, rule, match_scratch_);
@@ -411,6 +519,11 @@ void PluginEngine::apply_lexer_rules(IScintillaView& view, const LexerConfig& le
         }
 
         // Full Boost.Regex path via Scintilla (100% compatible with \K, lookbehinds, Unicode, etc.)
+        if (!search_flags_set) {
+            view.set_search_flags(sci::SCFIND_REGEXP | sci::SCFIND_POSIX);
+            search_flags_set = true;
+        }
+
         sci::Sci_Position search_pos = start_pos;
         bool color_set = false;
 
@@ -419,10 +532,15 @@ void PluginEngine::apply_lexer_rules(IScintillaView& view, const LexerConfig& le
             const sci::Sci_Position found_pos = view.search_in_target(
                 search_pos, end_pos, rule.pattern, match_end);
 
+            if (found_pos == -2) {
+                // Invalid regex in saved config: disable until next config reload.
+                rule.runtime_invalid = true;
+                break;
+            }
             if (found_pos < 0 || found_pos >= end_pos) break;
 
             if (match_end <= found_pos) {
-                search_pos = found_pos + 1;
+                search_pos = view.position_after(found_pos);
                 continue;
             }
 
@@ -469,8 +587,12 @@ void PluginEngine::style_config_view(int view_idx, bool force_full) {
     scan_config_colors(std::string_view(ptr, static_cast<std::size_t>(range_len)),
                        config_.global.use_rgb_format, color_scratch_);
 
+    std::uint32_t last_color = 0xFFFFFFFFu;
     for (const auto& cm : color_scratch_) {
-        view.set_indicator_value(cm.bgr_color);
+        if (cm.bgr_color != last_color) {
+            view.set_indicator_value(cm.bgr_color);
+            last_color = cm.bgr_color;
+        }
         view.indicator_fill_range(start_pos + static_cast<sci::Sci_Position>(cm.offset),
                                   static_cast<sci::Sci_Position>(cm.length));
     }
@@ -482,37 +604,69 @@ void PluginEngine::style_config_view(int view_idx, bool force_full) {
 }
 
 void PluginEngine::highlight_live_config_match(int config_view_idx, sci::Sci_Position position) {
+    const int target_view_idx = 1 - config_view_idx;
     auto& cfg_view = view_at(config_view_idx);
-    auto& target_view = view_at(1 - config_view_idx);
+    auto& target_view = view_at(target_view_idx);
 
     const sci::Sci_Position line = cfg_view.line_from_position(position);
     const sci::Sci_Position line_start = cfg_view.position_from_line(line);
-    const sci::Sci_Position line_len = cfg_view.line_length(line);
+    const sci::Sci_Position line_end = cfg_view.get_line_end_position(line);
+    const sci::Sci_Position line_len = line_end - line_start;
 
-    const sci::Sci_Position target_len = target_view.get_length();
-    target_view.set_indicator_current(indicator_id_);
-    if (target_len > 0) {
-        target_view.indicator_clear_range(0, target_len);
-    }
-    target_view.clear_annotations();
     cfg_view.clear_eol_annotations();
 
-    if (line_len <= 0) return;
-    const char* line_ptr = cfg_view.get_range_pointer(line_start, line_len);
-    if (!line_ptr) return;
-
+    // Parse the edited line BEFORE clearing indicators on target_view so typing comments
+    // or blank lines doesn't churn the target view unnecessarily.
     ParsedRuleLine parsed{};
-    if (!parse_rule_line(std::string_view(line_ptr, static_cast<std::size_t>(line_len)),
-                         config_.global.use_rgb_format, parsed)) {
+    bool valid_rule = false;
+    if (line_len > 0) {
+        if (const char* line_ptr = cfg_view.get_range_pointer(line_start, line_len); line_ptr != nullptr) {
+            valid_rule = parse_rule_line(std::string_view(line_ptr, static_cast<std::size_t>(line_len)),
+                                         config_.global.use_rgb_format, parsed);
+        }
+    }
+
+    auto clear_previous_preview = [&]() {
+        if (live_preview_target_view_ == target_view_idx && live_preview_end_ > live_preview_start_) {
+            const sci::Sci_Position target_len = target_view.get_length();
+            const sci::Sci_Position c_start = std::clamp<sci::Sci_Position>(live_preview_start_, 0, target_len);
+            const sci::Sci_Position c_end = std::clamp<sci::Sci_Position>(live_preview_end_, c_start, target_len);
+            if (c_end > c_start) {
+                target_view.set_indicator_current(indicator_id_);
+                target_view.indicator_clear_range(c_start, c_end - c_start);
+            }
+            views_[target_view_idx].invalidate();
+        }
+        if (has_live_preview_annotations_) {
+            target_view.clear_annotations();
+            has_live_preview_annotations_ = false;
+        }
+        live_preview_target_view_ = -1;
+        live_preview_start_ = 0;
+        live_preview_end_ = 0;
+    };
+
+    if (!valid_rule) {
+        clear_previous_preview();
         return;
     }
 
     const auto [scan_start, scan_end] = get_visible_range(target_view, kLivePreviewLineMargin);
+    clear_previous_preview();
     if (scan_end <= scan_start) return;
 
-    target_view.set_search_flags(sci::SCFIND_REGEXP | sci::SCFIND_POSIX);
     target_view.set_indicator_current(indicator_id_);
+    target_view.indicator_clear_range(scan_start, scan_end - scan_start);
+    views_[target_view_idx].invalidate();
+    live_preview_target_view_ = target_view_idx;
+    live_preview_start_ = scan_start;
+    live_preview_end_ = scan_end;
+
+    target_view.set_search_flags(sci::SCFIND_REGEXP | sci::SCFIND_POSIX);
     target_view.set_indicator_value(parsed.bgr_color);
+
+    const LexerConfig* target_lex = views_[target_view_idx].lexer;
+    sci::Sci_Position last_annotated_line = -1;
 
     sci::Sci_Position search_pos = scan_start;
     while (search_pos < scan_end) {
@@ -521,7 +675,7 @@ void PluginEngine::highlight_live_config_match(int config_view_idx, sci::Sci_Pos
             search_pos, scan_end, parsed.regex, match_end);
 
         if (found_pos == -2) {
-            if (npp_version_ >= kNppVersionEolAnnotation) {
+            if (supports_eol_annotations(npp_version_)) {
                 const std::string err = target_view.get_boost_regex_error();
                 if (!err.empty()) {
                     cfg_view.set_eol_annotation(line, config_.global.regex_error_style_id, err.c_str());
@@ -532,7 +686,7 @@ void PluginEngine::highlight_live_config_match(int config_view_idx, sci::Sci_Pos
         if (found_pos < 0 || found_pos >= scan_end) break;
 
         if (match_end <= found_pos) {
-            search_pos = found_pos + 1;
+            search_pos = target_view.position_after(found_pos);
             continue;
         }
 
@@ -540,13 +694,19 @@ void PluginEngine::highlight_live_config_match(int config_view_idx, sci::Sci_Pos
         target_view.indicator_fill_range(found_pos, clamped_end - found_pos);
 
         const int style_id = target_view.get_style_at(found_pos);
-        if (style_id > 0 && !parsed.whitelist_mask.test(style_id)) {
+        const bool is_excluded = target_lex ? target_lex->excluded_mask.test(style_id)
+                                            : (style_id > 0);
+        if (is_excluded && !parsed.whitelist_mask.test(style_id)) {
             const sci::Sci_Position target_line = target_view.line_from_position(found_pos);
-            char note[128];
-            std::snprintf(note, sizeof(note),
-                          "Style ID %d (excluded unless whitelisted or omitted from excluded_styles)",
-                          style_id);
-            target_view.set_annotation(target_line, config_.global.regex_error_style_id, note);
+            if (target_line != last_annotated_line) {
+                char note[128];
+                std::snprintf(note, sizeof(note),
+                              "Style ID %d (excluded unless whitelisted or omitted from excluded_styles)",
+                              style_id);
+                target_view.set_annotation(target_line, config_.global.regex_error_style_id, note);
+                has_live_preview_annotations_ = true;
+                last_annotated_line = target_line;
+            }
         }
 
         search_pos = clamped_end;
@@ -571,13 +731,24 @@ void PluginEngine::cmd_open_config() {
                               L"Configuration file not found:\n" + config_file_path_, true);
         return;
     }
+    const int source_view = npp_.get_current_view();
+    const bool was_single_view = npp_.is_single_view();
     npp_.open_document(config_file_path_);
-    npp_.move_to_other_view();
+    if (was_single_view || npp_.get_current_view() == source_view) {
+        npp_.move_to_other_view();
+    }
 }
 
 void PluginEngine::cmd_enhance_current_language() {
     const std::uintptr_t buf_id = npp_.get_current_buffer_id();
+    if (buf_id == 0 || paths_equal_ci(npp_.get_buffer_filename(buf_id), config_file_path_)) {
+        return;
+    }
+
     const std::string current_lang = npp_.get_language_name(buf_id);
+    if (current_lang.empty()) {
+        return;
+    }
 
     if (!npp_.path_exists(config_file_path_)) {
         npp_.show_message_box(L"EnhanceAnyLexer Error",
@@ -589,7 +760,7 @@ void PluginEngine::cmd_enhance_current_language() {
     cmd_open_config();
 
     const std::uintptr_t active_buf = npp_.get_current_buffer_id();
-    if (npp_.get_buffer_filename(active_buf) != config_file_path_) {
+    if (!paths_equal_ci(npp_.get_buffer_filename(active_buf), config_file_path_)) {
         npp_.show_message_box(L"EnhanceAnyLexer Error",
                               L"Unable to open configuration file:\n" + config_file_path_, true);
         return;
@@ -599,28 +770,87 @@ void PluginEngine::cmd_enhance_current_language() {
     auto& active_view = view_at(active_view_idx);
 
     if (!already_defined) {
+        const int eol_mode = active_view.get_eol_mode();
+        const std::string_view eol = (eol_mode == sci::SC_EOL_CRLF) ? "\r\n"
+                                   : (eol_mode == sci::SC_EOL_CR)   ? "\r"
+                                                                    : "\n";
         std::string tmpl;
-        tmpl.reserve(384);
-        tmpl += "\n[";
+        tmpl.reserve(400);
+        tmpl += eol;
+        tmpl += '[';
         tmpl += current_lang;
-        tmpl += "]\n"
-                "; Each 3-digit number is styled with color 0xff0050 (recoloring style IDs 3 and 6).\n"
-                "0xff0050[3, 6] = \\d{3}\n"
-                "; Each word \"test\" is styled with color 0x00bb00 unless in excluded_styles.\n"
-                "0x00bb00 = test\n"
-                "; Check stylers.xml or your active theme XML for valid style IDs:\n"
-                "excluded_styles = 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,21,22,23\n";
+        tmpl += ']';
+        tmpl += eol;
+        tmpl += "; Each 3-digit number is styled with color 0xff0050 (recoloring style IDs 3 and 6).";
+        tmpl += eol;
+        tmpl += "0xff0050[3, 6] = \\d{3}";
+        tmpl += eol;
+        tmpl += "; Each word \"test\" is styled with color 0x00bb00 unless in excluded_styles.";
+        tmpl += eol;
+        tmpl += "0x00bb00 = test";
+        tmpl += eol;
+        tmpl += "; Check stylers.xml or your active theme XML for valid style IDs:";
+        tmpl += eol;
+        tmpl += "excluded_styles = 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,21,22,23";
+        tmpl += eol;
+
         active_view.append_text(tmpl);
         const sci::Sci_Position last_line = std::max<sci::Sci_Position>(0, active_view.get_line_count() - 1);
         active_view.scroll_to_line(last_line);
     } else {
-        const std::string needle = "[" + current_lang + "]";
+        // Scan config lines directly to find the exact [language] header (case-insensitive),
+        // avoiding commented examples like "; [python]" and Scintilla regex/CRLF quirks.
         const sci::Sci_Position len = active_view.get_length();
-        active_view.set_search_flags(0);
-        sci::Sci_Position match_end = 0;
-        const sci::Sci_Position found = active_view.search_in_target(0, len, needle, match_end);
-        if (found >= 0) {
-            active_view.scroll_to_line(active_view.line_from_position(found));
+        sci::Sci_Position found_line = -1;
+        if (len > 0) {
+            if (const char* ptr = active_view.get_range_pointer(0, len); ptr != nullptr) {
+                const std::string_view text(ptr, static_cast<std::size_t>(len));
+                std::size_t pos = 0;
+                sci::Sci_Position cur_line = 0;
+                while (pos < text.size()) {
+                    const std::size_t nl = text.find('\n', pos);
+                    std::string_view sv = (nl == std::string_view::npos)
+                                              ? text.substr(pos)
+                                              : text.substr(pos, nl - pos);
+                    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) sv.remove_prefix(1);
+                    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) sv.remove_suffix(1);
+                    if (sv.size() >= 3 && sv.front() == '[' && sv.back() == ']') {
+                        std::string_view inner = sv.substr(1, sv.size() - 2);
+                        while (!inner.empty() && (inner.front() == ' ' || inner.front() == '\t')) inner.remove_prefix(1);
+                        while (!inner.empty() && (inner.back() == ' ' || inner.back() == '\t')) inner.remove_suffix(1);
+                        if (inner.size() == current_lang.size()) {
+                            bool eq = true;
+                            for (std::size_t k = 0; k < inner.size(); ++k) {
+                                unsigned char ca = static_cast<unsigned char>(inner[k]);
+                                if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca | 0x20u);
+                                if (static_cast<char>(ca) != current_lang[k]) {
+                                    eq = false;
+                                    break;
+                                }
+                            }
+                            if (eq) {
+                                found_line = cur_line;
+                                break;
+                            }
+                        }
+                    }
+                    if (nl == std::string_view::npos) break;
+                    pos = nl + 1;
+                    ++cur_line;
+                }
+            }
+        }
+        if (found_line >= 0) {
+            active_view.scroll_to_line(found_line);
+        } else {
+            // Fallback via Scintilla regex if get_range_pointer was unavailable
+            const std::string pattern = "^[ \\t]*\\[[ \\t]*" + escape_regex_literal(current_lang) + "[ \\t]*\\][ \\t\\r]*$";
+            active_view.set_search_flags(sci::SCFIND_REGEXP | sci::SCFIND_POSIX);
+            sci::Sci_Position match_end = 0;
+            const sci::Sci_Position found = active_view.search_in_target(0, len, pattern, match_end);
+            if (found >= 0) {
+                active_view.scroll_to_line(active_view.line_from_position(found));
+            }
         }
     }
 }

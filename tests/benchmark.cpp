@@ -14,7 +14,7 @@
 using Clock = std::chrono::steady_clock;
 
 int main() {
-    // Generate a realistic 60-line visible viewport (~8.4 KB of Python code)
+    // Generate a realistic 120-line visible viewport (~8.4 KB of Python code)
     std::string viewport;
     for (int i = 0; i < 60; ++i) {
         viewport += "    def compute_metric_" + std::to_string(i) +
@@ -28,7 +28,7 @@ int main() {
 
     constexpr int kIters = 2000;
 
-    // 1. FastScanner (WordList direct-memory) vs std::regex
+    // 1. FastScanner (WordList direct-memory flat hash table) vs std::regex
     std::vector<eal::MatchSpan> matches;
     matches.reserve(512);
     auto t0 = Clock::now();
@@ -82,7 +82,7 @@ int main() {
     const double vec_ns  = std::chrono::duration<double, std::nano>(t7 - t6).count() / kLookups;
 
     std::printf("Viewport size: %zu bytes (%zu matches/pass)\n", viewport.size(), fast_total / kIters);
-    std::printf("FastScanner (WordList): %.2f us/pass  |  Regex: %.2f us/pass  |  Speedup: %.1fx\n",
+    std::printf("FastScanner (WordList): %.2f us/pass  |  std::regex: %.2f us/pass  |  Speedup: %.1fx\n",
                 fast_us, regex_us, regex_us / fast_us);
     std::printf("StyleMask O(1):         %.2f ns/check |  Linear vec(20): %.2f ns/check |  Speedup: %.1fx\n",
                 mask_ns, vec_ns, vec_ns / mask_ns);

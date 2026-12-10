@@ -1,7 +1,5 @@
 #include "scintilla_bridge.hpp"
 
-#include <cstring>
-
 namespace eal {
 
 sci::Sci_Position DirectScintillaView::get_length() const {
@@ -43,6 +41,16 @@ sci::Sci_Position DirectScintillaView::line_from_position(sci::Sci_Position pos)
 sci::Sci_Position DirectScintillaView::line_length(sci::Sci_Position doc_line) const {
     return static_cast<sci::Sci_Position>(
         call(sci::SCI_LINELENGTH, static_cast<sci::uptr_t>(doc_line)));
+}
+
+sci::Sci_Position DirectScintillaView::position_after(sci::Sci_Position pos) const {
+    const sci::Sci_Position next = static_cast<sci::Sci_Position>(
+        call(sci::SCI_POSITIONAFTER, static_cast<sci::uptr_t>(pos)));
+    return (next > pos) ? next : (pos + 1);
+}
+
+int DirectScintillaView::get_eol_mode() const {
+    return static_cast<int>(call(sci::SCI_GETEOLMODE));
 }
 
 int DirectScintillaView::get_style_at(sci::Sci_Position pos) const {
@@ -124,8 +132,8 @@ void DirectScintillaView::clear_annotations() {
 }
 
 void DirectScintillaView::set_annotation(sci::Sci_Position line, int style_id, const char* text) {
-    call(sci::SCI_ANNOTATIONSETSTYLE, static_cast<sci::uptr_t>(line), style_id);
     call(sci::SCI_ANNOTATIONSETTEXT, static_cast<sci::uptr_t>(line), reinterpret_cast<sci::sptr_t>(text));
+    call(sci::SCI_ANNOTATIONSETSTYLE, static_cast<sci::uptr_t>(line), style_id);
     call(sci::SCI_ANNOTATIONSETVISIBLE, sci::ANNOTATION_BOXED);
 }
 
@@ -134,12 +142,13 @@ void DirectScintillaView::clear_eol_annotations() {
 }
 
 void DirectScintillaView::set_eol_annotation(sci::Sci_Position line, int style_id, const char* text) {
-    call(sci::SCI_EOLANNOTATIONSETSTYLE, static_cast<sci::uptr_t>(line), style_id);
     call(sci::SCI_EOLANNOTATIONSETTEXT, static_cast<sci::uptr_t>(line), reinterpret_cast<sci::sptr_t>(text));
+    call(sci::SCI_EOLANNOTATIONSETSTYLE, static_cast<sci::uptr_t>(line), style_id);
     call(sci::SCI_EOLANNOTATIONSETVISIBLE, sci::EOLANNOTATION_ANGLE_CIRCLE);
 }
 
 void DirectScintillaView::append_text(std::string_view text) {
+    if (text.empty()) return;
     call(sci::SCI_APPENDTEXT,
          static_cast<sci::uptr_t>(text.size()),
          reinterpret_cast<sci::sptr_t>(text.data()));

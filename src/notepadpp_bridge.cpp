@@ -9,8 +9,10 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
+#include <cwchar>
+#include <limits>
 #include <string>
-#include <vector>
 
 namespace eal {
 
@@ -32,8 +34,6 @@ namespace {
 
 void Win32NotepadPP::bind(void* npp_hwnd) noexcept {
     npp_hwnd_ = npp_hwnd;
-    splitter_hwnd_ = ::FindWindowExW(
-        static_cast<HWND>(npp_hwnd_), nullptr, L"splitterContainer", nullptr);
 }
 
 int Win32NotepadPP::get_current_view() const {
@@ -94,9 +94,10 @@ std::wstring Win32NotepadPP::get_buffer_filename(std::uintptr_t buffer_id) const
         static_cast<HWND>(npp_hwnd_), npp::NPPM_GETFULLPATHFROMBUFFERID,
         static_cast<WPARAM>(buffer_id), 0);
     if (len <= 0) return {};
-    std::wstring out(static_cast<std::size_t>(len), L'\0');
+    std::wstring out(static_cast<std::size_t>(len) + 1, L'\0');
     ::SendMessageW(static_cast<HWND>(npp_hwnd_), npp::NPPM_GETFULLPATHFROMBUFFERID,
                    static_cast<WPARAM>(buffer_id), reinterpret_cast<LPARAM>(out.data()));
+    out.resize(std::wcslen(out.c_str()));
     return out;
 }
 
@@ -104,9 +105,10 @@ std::wstring Win32NotepadPP::get_plugin_config_dir() const {
     const LRESULT len = ::SendMessageW(
         static_cast<HWND>(npp_hwnd_), npp::NPPM_GETPLUGINSCONFIGDIR, 0, 0);
     if (len <= 0) return {};
-    std::wstring out(static_cast<std::size_t>(len), L'\0');
+    std::wstring out(static_cast<std::size_t>(len) + 1, L'\0');
     ::SendMessageW(static_cast<HWND>(npp_hwnd_), npp::NPPM_GETPLUGINSCONFIGDIR,
-                   static_cast<WPARAM>(len + 1), reinterpret_cast<LPARAM>(out.data()));
+                   static_cast<WPARAM>(out.size()), reinterpret_cast<LPARAM>(out.data()));
+    out.resize(std::wcslen(out.c_str()));
     return out;
 }
 
@@ -116,8 +118,9 @@ std::uintptr_t Win32NotepadPP::get_notepad_version() const {
 }
 
 bool Win32NotepadPP::is_single_view() const {
-    if (!splitter_hwnd_) return true;
-    return ::IsWindowVisible(static_cast<HWND>(splitter_hwnd_)) == FALSE;
+    const LRESULT idx1 = ::SendMessageW(
+        static_cast<HWND>(npp_hwnd_), npp::NPPM_GETCURRENTDOCINDEX, 0, 1);
+    return idx1 < 0;
 }
 
 bool Win32NotepadPP::allocate_indicator(int& out_indicator_id) const {
@@ -195,11 +198,14 @@ bool Win32NotepadPP::write_file_utf8(const std::wstring& path, std::string_view 
                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
 
-    DWORD total_written = 0;
-    const DWORD to_write = static_cast<DWORD>(content.size());
-    while (total_written < to_write) {
+    std::size_t total_written = 0;
+    const std::size_t total_size = content.size();
+    while (total_written < total_size) {
+        const std::size_t remaining = total_size - total_written;
+        const DWORD to_write = static_cast<DWORD>(
+            std::min<std::size_t>(remaining, std::numeric_limits<DWORD>::max()));
         DWORD chunk = 0;
-        if (!::WriteFile(h, content.data() + total_written, to_write - total_written, &chunk, nullptr)) {
+        if (!::WriteFile(h, content.data() + total_written, to_write, &chunk, nullptr) || chunk == 0) {
             ::CloseHandle(h);
             return false;
         }

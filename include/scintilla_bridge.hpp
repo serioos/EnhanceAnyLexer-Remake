@@ -25,6 +25,8 @@ public:
     [[nodiscard]] virtual sci::Sci_Position get_line_end_position(sci::Sci_Position doc_line) const = 0;
     [[nodiscard]] virtual sci::Sci_Position line_from_position(sci::Sci_Position pos) const = 0;
     [[nodiscard]] virtual sci::Sci_Position line_length(sci::Sci_Position doc_line) const = 0;
+    [[nodiscard]] virtual sci::Sci_Position position_after(sci::Sci_Position pos) const = 0;
+    [[nodiscard]] virtual int get_eol_mode() const = 0;
     [[nodiscard]] virtual int get_style_at(sci::Sci_Position pos) const = 0;
 
     // Contiguous zero-copy pointer into Scintilla's document buffer for [start, start + length).
@@ -80,6 +82,8 @@ public:
     [[nodiscard]] sci::Sci_Position get_line_end_position(sci::Sci_Position doc_line) const override;
     [[nodiscard]] sci::Sci_Position line_from_position(sci::Sci_Position pos) const override;
     [[nodiscard]] sci::Sci_Position line_length(sci::Sci_Position doc_line) const override;
+    [[nodiscard]] sci::Sci_Position position_after(sci::Sci_Position pos) const override;
+    [[nodiscard]] int get_eol_mode() const override;
     [[nodiscard]] int get_style_at(sci::Sci_Position pos) const override;
     [[nodiscard]] const char* get_range_pointer(sci::Sci_Position start, sci::Sci_Position length) const override;
 

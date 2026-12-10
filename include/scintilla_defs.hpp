@@ -46,6 +46,7 @@ struct SCNotification {
 inline constexpr unsigned int SCI_GETLENGTH                = 2006;
 inline constexpr unsigned int SCI_GETSTYLEAT               = 2010;
 inline constexpr unsigned int SCI_GOTOLINE                 = 2024;
+inline constexpr unsigned int SCI_GETEOLMODE               = 2030;
 inline constexpr unsigned int SCI_STYLESETFORE             = 2051;
 inline constexpr unsigned int SCI_STYLESETITALIC           = 2054;
 inline constexpr unsigned int SCI_INDICSETSTYLE            = 2080;
@@ -70,6 +71,7 @@ inline constexpr unsigned int SCI_APPENDTEXT               = 2282;
 inline constexpr unsigned int SCI_LINELENGTH               = 2350;
 inline constexpr unsigned int SCI_LINESONSCREEN            = 2370;
 inline constexpr unsigned int SCI_SETVISIBLEPOLICY         = 2394;
+inline constexpr unsigned int SCI_POSITIONAFTER            = 2418;
 inline constexpr unsigned int SCI_SETINDICATORCURRENT      = 2500;
 inline constexpr unsigned int SCI_SETINDICATORVALUE        = 2502;
 inline constexpr unsigned int SCI_INDICATORFILLRANGE       = 2504;
@@ -87,6 +89,11 @@ inline constexpr unsigned int SCI_EOLANNOTATIONSETSTYLE    = 2742;
 inline constexpr unsigned int SCI_EOLANNOTATIONCLEARALL    = 2744;
 inline constexpr unsigned int SCI_EOLANNOTATIONSETVISIBLE  = 2745;
 inline constexpr unsigned int SCI_GETBOOSTREGEXERRMSG      = 5000;
+
+// EOL modes
+inline constexpr int SC_EOL_CRLF = 0;
+inline constexpr int SC_EOL_CR   = 1;
+inline constexpr int SC_EOL_LF   = 2;
 
 // Search flags
 inline constexpr int SCFIND_MATCHCASE = 0x00000004;
@@ -115,6 +122,7 @@ inline constexpr unsigned int SCN_MARGINCLICK = 2010;
 // Modification & update flags
 inline constexpr int SC_MOD_INSERTTEXT        = 0x01;
 inline constexpr int SC_MOD_DELETETEXT        = 0x02;
+inline constexpr int SC_MOD_CHANGEFOLD        = 0x08;
 inline constexpr int SC_UPDATE_CONTENT        = 0x01;
 inline constexpr int SC_UPDATE_SELECTION      = 0x02;
 inline constexpr int SC_UPDATE_V_SCROLL       = 0x04;

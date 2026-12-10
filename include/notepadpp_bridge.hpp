@@ -63,7 +63,6 @@ public:
 
 private:
     void* npp_hwnd_ = nullptr;
-    void* splitter_hwnd_ = nullptr;
 };
 #endif
 

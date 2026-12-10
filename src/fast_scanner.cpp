@@ -42,6 +42,76 @@ inline constexpr auto kAsciiLower = make_ascii_lower_table();
 inline constexpr auto kIsWordChar = make_word_char_table();
 inline constexpr auto kIsRegexMeta = make_regex_meta_table();
 
+[[nodiscard]] inline std::uint64_t fnv1a_64(const char* data, std::size_t len) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= static_cast<unsigned char>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+[[nodiscard]] std::size_t next_pow2(std::size_t n) noexcept {
+    std::size_t cap = 8;
+    while (cap < n) cap <<= 1;
+    return cap;
+}
+
+// Lookup a token in a flat open-addressed WordTable; returns rule_idx or -1 if not found.
+[[nodiscard]] inline int word_table_find(const WordTable& table, std::string_view tok) noexcept {
+    if (table.slots.empty()) return -1;
+    const std::uint64_t h = fnv1a_64(tok.data(), tok.size());
+    std::size_t idx = static_cast<std::size_t>(h) & table.mask;
+    const char* const pool = table.pool.data();
+    const std::size_t tlen = tok.size();
+    for (;;) {
+        const auto& slot = table.slots[idx];
+        if (slot.hash == 0) return -1;
+        if (slot.hash == h && slot.length == tlen &&
+            std::memcmp(pool + slot.offset, tok.data(), tlen) == 0) {
+            return static_cast<int>(slot.rule_idx);
+        }
+        idx = (idx + 1) & table.mask;
+    }
+}
+
+void build_word_table(const std::vector<std::pair<std::string_view, std::uint16_t>>& entries,
+                      WordTable& out) {
+    out.clear();
+    if (entries.empty()) return;
+
+    std::size_t total_bytes = 0;
+    for (const auto& [w, _] : entries) total_bytes += w.size();
+    out.pool.reserve(total_bytes);
+
+    const std::size_t cap = next_pow2(entries.size() * 2 + 1);
+    out.slots.assign(cap, WordHashSlot{});
+    out.mask = cap - 1;
+
+    for (const auto& [w, ridx] : entries) {
+        const std::uint64_t h = fnv1a_64(w.data(), w.size());
+        std::size_t idx = static_cast<std::size_t>(h) & out.mask;
+        for (;;) {
+            auto& slot = out.slots[idx];
+            if (slot.hash == 0) {
+                slot.hash = h;
+                slot.offset = static_cast<std::uint32_t>(out.pool.size());
+                slot.length = static_cast<std::uint16_t>(w.size());
+                slot.rule_idx = ridx;
+                out.pool.append(w.data(), w.size());
+                break;
+            }
+            if (slot.hash == h && slot.length == w.size() &&
+                std::memcmp(out.pool.data() + slot.offset, w.data(), w.size()) == 0) {
+                // Later rule overrides earlier rule
+                slot.rule_idx = ridx;
+                break;
+            }
+            idx = (idx + 1) & out.mask;
+        }
+    }
+}
+
 [[nodiscard]] constexpr bool is_pure_ascii_literal(std::string_view sv) noexcept {
     if (sv.empty()) return false;
     for (unsigned char c : sv) {
@@ -119,11 +189,30 @@ bool try_parse_word_list(std::string_view sv, std::vector<std::string_view>& wor
 
 }  // namespace
 
+bool has_non_ascii(std::string_view text) noexcept {
+    const char* p = text.data();
+    std::size_t n = text.size();
+    while (n >= 8) {
+        std::uint64_t chunk = 0;
+        std::memcpy(&chunk, p, 8);
+        if ((chunk & 0x8080808080808080ULL) != 0) return true;
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        if ((static_cast<unsigned char>(*p) & 0x80u) != 0) return true;
+        ++p;
+        --n;
+    }
+    return false;
+}
+
 void classify_rule(RegexRule& rule) {
     rule.kind = RuleKind::ScintillaRegex;
     rule.case_sensitive = false;
     rule.fast_literal.clear();
     rule.fast_words.clear();
+    rule.word_table.clear();
     rule.word_len_mask = 0;
     rule.min_word_len = 0;
     rule.max_word_len = 0;
@@ -175,7 +264,93 @@ void classify_rule(RegexRule& rule) {
                 set_bit_256(rule.first_char_mask, static_cast<unsigned char>(c0 & ~0x20u));
             }
         }
+
+        if (rule.fast_words.size() > 1) {
+            std::vector<std::pair<std::string_view, std::uint16_t>> entries;
+            entries.reserve(rule.fast_words.size());
+            for (const auto& w : rule.fast_words) {
+                entries.emplace_back(w, std::uint16_t{0});
+            }
+            build_word_table(entries, rule.word_table);
+        }
         return;
+    }
+}
+
+void build_merged_word_groups(LexerConfig& lexer) {
+    lexer.word_groups.clear();
+    const std::size_t n = lexer.rules.size();
+    std::size_t i = 0;
+
+    while (i < n) {
+        if (lexer.rules[i].skip_rule || lexer.rules[i].kind != RuleKind::WordList ||
+            lexer.rules[i].fast_words.empty()) {
+            ++i;
+            continue;
+        }
+
+        // Collect a contiguous run of WordList rules that can be safely merged
+        // (no word collision with differing allowed_mask).
+        std::size_t run_start = i;
+        std::size_t run_end = i + 1;
+
+        while (run_end < n) {
+            const auto& cand = lexer.rules[run_end];
+            if (cand.skip_rule || cand.kind != RuleKind::WordList || cand.fast_words.empty()) {
+                break;
+            }
+            // Check if any word in cand collides with an earlier rule in [run_start, run_end)
+            // that has a different allowed_mask (which could change style-dependent precedence).
+            bool conflict = false;
+            for (std::size_t prev = run_start; prev < run_end && !conflict; ++prev) {
+                const auto& pr = lexer.rules[prev];
+                if (pr.allowed_mask == cand.allowed_mask) continue;
+                for (const auto& cw : cand.fast_words) {
+                    const std::string cw_lower = to_lower_copy(cw);
+                    for (const auto& pw : pr.fast_words) {
+                        if (pr.case_sensitive && cand.case_sensitive) {
+                            if (pw == cw) { conflict = true; break; }
+                        } else {
+                            if (to_lower_copy(pw) == cw_lower) { conflict = true; break; }
+                        }
+                    }
+                    if (conflict) break;
+                }
+            }
+            if (conflict) break;
+            ++run_end;
+        }
+
+        if (run_end - run_start >= 2) {
+            MergedWordGroup grp{};
+            grp.start_rule = run_start;
+            grp.end_rule = run_end;
+            grp.min_word_len = lexer.rules[run_start].min_word_len;
+            grp.max_word_len = lexer.rules[run_start].max_word_len;
+
+            std::vector<std::pair<std::string_view, std::uint16_t>> cs_entries;
+            std::vector<std::pair<std::string_view, std::uint16_t>> ci_entries;
+
+            for (std::size_t r = run_start; r < run_end; ++r) {
+                const auto& rule = lexer.rules[r];
+                grp.min_word_len = std::min(grp.min_word_len, rule.min_word_len);
+                grp.max_word_len = std::max(grp.max_word_len, rule.max_word_len);
+                grp.word_len_mask |= rule.word_len_mask;
+                for (std::size_t w = 0; w < 4; ++w) {
+                    grp.first_char_mask[w] |= rule.first_char_mask[w];
+                }
+                auto& dst = rule.case_sensitive ? cs_entries : ci_entries;
+                for (const auto& word : rule.fast_words) {
+                    dst.emplace_back(word, static_cast<std::uint16_t>(r));
+                }
+            }
+
+            build_word_table(cs_entries, grp.cs_table);
+            build_word_table(ci_entries, grp.ci_table);
+            lexer.word_groups.push_back(std::move(grp));
+        }
+
+        i = run_end;
     }
 }
 
@@ -267,6 +442,12 @@ void scan_word_list(std::string_view text, const RegexRule& rule, std::vector<Ma
             ++i;
         }
 
+        // Guard against UTF-8 non-ASCII word characters adjacent to ASCII letters (e.g. "üself")
+        if ((start > 0 && static_cast<unsigned char>(data[start - 1]) >= 0x80u) ||
+            (i < len && static_cast<unsigned char>(data[i]) >= 0x80u)) {
+            continue;
+        }
+
         const std::size_t wlen = i - start;
         if (wlen < min_len || wlen > max_len) continue;
         if (wlen < 64 && ((len_mask >> wlen) & std::uint64_t{1}) == 0) continue;
@@ -287,9 +468,65 @@ void scan_word_list(std::string_view text, const RegexRule& rule, std::vector<Ma
                 out.push_back(MatchSpan{start, wlen});
             }
         } else {
-            if (std::binary_search(words.begin(), words.end(), tok)) {
+            if (word_table_find(rule.word_table, tok) >= 0) {
                 out.push_back(MatchSpan{start, wlen});
             }
+        }
+    }
+}
+
+void scan_merged_word_group(std::string_view text, const MergedWordGroup& group,
+                            std::vector<RuleMatchSpan>& out) {
+    if (text.size() < group.min_word_len) return;
+
+    const char* const data = text.data();
+    const std::size_t len = text.size();
+    const std::size_t min_len = group.min_word_len;
+    const std::size_t max_len = group.max_word_len;
+    const std::uint64_t len_mask = group.word_len_mask;
+    const bool has_cs = !group.cs_table.empty();
+    const bool has_ci = !group.ci_table.empty();
+
+    char lower_buf[128];
+
+    std::size_t i = 0;
+    while (i < len) {
+        while (i < len && !kIsWordChar[static_cast<unsigned char>(data[i])]) {
+            ++i;
+        }
+        if (i >= len) break;
+
+        const std::size_t start = i;
+        ++i;
+        while (i < len && kIsWordChar[static_cast<unsigned char>(data[i])]) {
+            ++i;
+        }
+
+        if ((start > 0 && static_cast<unsigned char>(data[start - 1]) >= 0x80u) ||
+            (i < len && static_cast<unsigned char>(data[i]) >= 0x80u)) {
+            continue;
+        }
+
+        const std::size_t wlen = i - start;
+        if (wlen < min_len || wlen > max_len) continue;
+        if (wlen < 64 && ((len_mask >> wlen) & std::uint64_t{1}) == 0) continue;
+        if (!test_bit_256(group.first_char_mask, static_cast<unsigned char>(data[start]))) continue;
+
+        int matched_rule = -1;
+        if (has_cs) {
+            matched_rule = word_table_find(group.cs_table, std::string_view(data + start, wlen));
+        }
+        if (has_ci) {
+            for (std::size_t k = 0; k < wlen; ++k) {
+                lower_buf[k] = static_cast<char>(kAsciiLower[static_cast<unsigned char>(data[start + k])]);
+            }
+            const int ci_rule = word_table_find(group.ci_table, std::string_view(lower_buf, wlen));
+            if (ci_rule > matched_rule) {
+                matched_rule = ci_rule;
+            }
+        }
+        if (matched_rule >= 0) {
+            out.push_back(RuleMatchSpan{start, wlen, static_cast<std::uint16_t>(matched_rule)});
         }
     }
 }
@@ -335,12 +572,20 @@ void scan_config_colors(std::string_view text, bool use_rgb_format, std::vector<
                     }
                 }
 
-                // Must be followed by word boundary (not identifier char) and have '=' later on the line
-                const bool at_boundary = (tok_end == line_end) ||
-                                         !kIsWordChar[static_cast<unsigned char>(text[tok_end])];
-                if (at_boundary && tok_end > p) {
-                    const std::string_view rest = text.substr(tok_end, line_end - tok_end);
-                    if (rest.find('=') != std::string_view::npos) {
+                // Validate that only optional whitespace and/or a '[...]' whitelist precedes '='
+                if (tok_end > p) {
+                    std::size_t q = tok_end;
+                    while (q < line_end && (text[q] == ' ' || text[q] == '\t')) ++q;
+                    if (q < line_end && text[q] == '[') {
+                        const std::size_t rb = text.find(']', q + 1);
+                        if (rb != std::string_view::npos && rb < line_end) {
+                            q = rb + 1;
+                            while (q < line_end && (text[q] == ' ' || text[q] == '\t')) ++q;
+                        } else {
+                            q = line_end;  // unclosed bracket -> reject
+                        }
+                    }
+                    if (q < line_end && text[q] == '=') {
                         const std::string_view tok = text.substr(p, tok_end - p);
                         if (auto color = parse_color(tok); color.has_value()) {
                             const std::uint32_t bgr = use_rgb_format ? rgb_to_bgr(*color) : *color;
